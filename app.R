@@ -4,8 +4,6 @@ library(shiny)
 library(tidyverse)
 library(bslib)
 library(ape)
-library(multimode)
-library(genefilter)
 library(shinycssloaders)
 library(processx)
 
