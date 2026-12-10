@@ -1,46 +1,86 @@
 
+# ============================================================
+# SpeciTimes - Generate Species Intervals
+# ============================================================
+#
+# Purpose:
+#   Generate crown-to-stem speciation intervals from
+#   rooted, ultrametric, time-calibrated phylogenies.
+#
+# This module does NOT:
+#   - Generate time bins
+#   - Calculate TTS
+#   - Calculate KDE
+#   - Run BOOTMODE
+#
+# Required packages:
+#   shiny, bslib, ape, dplyr, tibble, purrr,
+#   stringr, readr
+#
+# Tree branch lengths must be in Myr.
+#
+# ============================================================
+
+
+# ============================================================
+# 1. USER INTERFACE
+# ============================================================
+
 generate_intervals_ui <- function(id) {
-  ns <- NS(id)
   
-  tagList(
-    h2("Generate Species Intervals From Trees"),
+  ns <- shiny::NS(id)
+  
+  shiny::tagList(
     
-    sidebarLayout(
-      sidebarPanel(
-        fileInput(
+    shiny::h2(
+      "Generate Species Intervals From Trees"
+    ),
+    
+    shiny::sidebarLayout(
+      
+      shiny::sidebarPanel(
+        
+        # ----------------------------------------------------
+        # Tree upload
+        # ----------------------------------------------------
+        
+        shiny::fileInput(
           ns("tree_file"),
-          label = span(
-            "Upload timetree",
-            tooltip(
-              bsicons::bs_icon(
-                "info-circle",
-                title = "About tree format"
-              ),
-              paste(
-                "Upload a rooted, time-scaled Newick tree.",
-                "Tip labels must contain binomial species names (eg. 
-                Homo_sapiens).",
-                "If there are duplicates, add a unique identifier (eg. 
-                Homo_sapiens_1)",
-                "Unclassied species should be Genus_sp._unique_identifier",
-                "Accepted formats: .nwk, .tree, .tre, and .treefile."
-              ),
-              placement = "right"
-            )
-          ),
-          accept = c(".nwk", ".tree", ".tre", ".treefile")
+          "Upload timetree",
+          accept = c(
+            ".nwk",
+            ".tree",
+            ".tre",
+            ".treefile"
+          )
         ),
         
-        numericInput(
+        shiny::helpText(
+          paste(
+            "Upload a rooted, ultrametric timetree.",
+            "Branch lengths must represent time in Myr.",
+            "Tip labels should use Genus_species",
+            "or Genus_species_uniqueID.",
+            "Unclassified tips should use Genus_sp._ID."
+          )
+        ),
+        
+        shiny::tags$hr(),
+        
+        # ----------------------------------------------------
+        # Species classification
+        # ----------------------------------------------------
+        
+        shiny::numericInput(
           ns("monophyly_threshold"),
           "Minimum monophyly (%)",
-          value = 95,
+          value = 100,
           min = 0,
           max = 100,
           step = 1
         ),
         
-        radioButtons(
+        shiny::radioButtons(
           ns("unclassified_handling"),
           "Unclassified tips",
           choices = c(
@@ -50,67 +90,89 @@ generate_intervals_ui <- function(id) {
           selected = "ignore"
         ),
         
-        selectInput(
+        shiny::tags$hr(),
+        
+        # ----------------------------------------------------
+        # Species merging
+        # ----------------------------------------------------
+        
+        shiny::h4("Merge species"),
+        
+        shiny::selectInput(
           ns("merge_species_1"),
           "Keep species name",
           choices = NULL
         ),
         
-        selectInput(
+        shiny::selectInput(
           ns("merge_species_2"),
           "Merge this species into it",
           choices = NULL
         ),
         
-        actionButton(
+        shiny::actionButton(
           ns("merge_species"),
           "Merge species"
         ),
         
-        div(
-          class = "d-grid gap-2 mt-3",
-          
-          actionButton(
-            ns("add_tree"),
-            "Add tree intervals"
-          ),
-          
-          downloadButton(
-            ns("download_intervals"),
-            "Download generated intervals"
-          )
-        )
+        shiny::tags$hr(),
+        
+        # ----------------------------------------------------
+        # Generate and export
+        # ----------------------------------------------------
+        
+        shiny::actionButton(
+          ns("add_tree"),
+          "Add tree intervals"
         ),
+        
+        shiny::br(),
+        shiny::br(),
+        
+        shiny::downloadButton(
+          ns("download_intervals"),
+          "Download generated intervals"
+        )
+      ),
       
-      mainPanel(
-        accordion(
+      shiny::mainPanel(
+        
+        bslib::accordion(
           
-          accordion_panel(
+          bslib::accordion_panel(
             "Tree figure",
-            plotOutput(
+            shiny::plotOutput(
               ns("tree_plot"),
               height = "700px"
             )
           ),
           
-          accordion_panel(
+          bslib::accordion_panel(
             "Tree summary",
-            tableOutput(ns("tree_summary"))
+            shiny::tableOutput(
+              ns("tree_summary")
+            )
           ),
           
-          accordion_panel(
+          bslib::accordion_panel(
             "Generated intervals",
-            tableOutput(ns("interval_preview"))
+            shiny::tableOutput(
+              ns("interval_preview")
+            )
           ),
           
-          accordion_panel(
+          bslib::accordion_panel(
             "Recognized tip names",
-            tableOutput(ns("tip_species_preview"))
+            shiny::tableOutput(
+              ns("tip_species_preview")
+            )
           ),
           
-          accordion_panel(
+          bslib::accordion_panel(
             "Species groups",
-            tableOutput(ns("species_groups_preview"))
+            shiny::tableOutput(
+              ns("species_groups_preview")
+            )
           ),
           
           open = "Tree summary",
@@ -122,548 +184,863 @@ generate_intervals_ui <- function(id) {
 }
 
 
+# ============================================================
+# 2. SERVER
+# ============================================================
+
 generate_intervals_server <- function(id) {
-  moduleServer(id, function(input, output, session) {
-    
-    saved_intervals <- reactiveVal(tibble())
-    
-    merge_pair <- reactiveVal(NULL)
-    
-    tree <- reactive({
-      req(input$tree_file)
+  
+  shiny::moduleServer(
+    id,
+    function(input, output, session) {
       
-      ape::read.tree(
-        input$tree_file$datapath
-      )
-    })
-    
-    get_species_mrca <- function(current_tree, species_tips) {
+      # ------------------------------------------------------
+      # Store generated intervals
+      # ------------------------------------------------------
       
-      tip_numbers <- which(
-        current_tree$tip.label %in% species_tips
+      saved_intervals <- shiny::reactiveVal(
+        tibble::tibble()
       )
       
-      if (length(tip_numbers) != length(species_tips)) {
-        stop("Not all species tips were matched in the tree.")
-      }
+      # Named vector:
+      # original species name -> merged species name
       
-      ape::getMRCA(current_tree, tip_numbers)
-    }
-    
-    extract_species_name <- function(tip_label) {
-      
-      cleaned_label <- tip_label |>
-        str_replace_all(" ", "_")
-      
-      match <- str_match(
-        cleaned_label,
-        "^([^_]+)_(sp\\.?|[^_]+)(?:_|$)"
+      merge_map <- shiny::reactiveVal(
+        character()
       )
       
-      species <- if_else(
-        is.na(match[, 1]),
-        NA_character_,
-        paste0(
-          match[, 2],
-          "_",
-          if_else(match[, 3] == "sp", "sp.", match[, 3])
+      
+      # ====================================================
+      # 3. READ AND VALIDATE TREE
+      # ====================================================
+      
+      tree <- shiny::reactive({
+        
+        shiny::req(input$tree_file)
+        
+        current_tree <- ape::read.tree(
+          input$tree_file$datapath
         )
-      )
-      
-      species
-    }
-    
-    
-    tip_species <- reactive({
-      current_tree <- tree()
-      
-      tibble(
-        tip_index = seq_along(current_tree$tip.label),
-        tip_label = current_tree$tip.label,
-        species = extract_species_name(current_tree$tip.label)
-      ) |>
-        mutate(
-          status = case_when(
-            is.na(species) ~ "Unrecognized",
-            str_detect(species, "_sp\\.$") ~ "Unclassified",
-            TRUE ~ "Recognized"
+        
+        shiny::validate(
+          
+          shiny::need(
+            inherits(current_tree, "phylo"),
+            "Upload one valid Newick phylogeny."
+          ),
+          
+          shiny::need(
+            ape::is.rooted(current_tree),
+            "The tree must be rooted."
+          ),
+          
+          shiny::need(
+            !is.null(current_tree$edge.length),
+            "The tree must contain branch lengths."
+          ),
+          
+          shiny::need(
+            !is.null(current_tree$edge.length) &&
+              all(
+                is.finite(current_tree$edge.length)
+              ) &&
+              all(current_tree$edge.length >= 0),
+            "Branch lengths must be finite and nonnegative."
+          ),
+          
+          shiny::need(
+            !is.null(current_tree$edge.length) &&
+              ape::is.ultrametric(
+                current_tree,
+                tol = 1e-4
+              ),
+            "The tree must be ultrametric."
           )
         )
-    })
-    
-    observe({
-      species_choices <- tip_species() |>
-        filter(!is.na(species)) |>
-        distinct(species) |>
-        arrange(species) |>
-        pull(species)
+        
+        current_tree
+      })
       
-      req(length(species_choices) > 0)
       
-      updateSelectInput(
-        session,
-        "merge_species_1",
-        choices = species_choices
-      )
+      # ====================================================
+      # 4. TREE NODE AGES
+      # ====================================================
+      #
+      # For an ultrametric tree:
+      #
+      # node age = tree height - root-to-node distance
+      #
+      # Tips have ages approximately equal to zero.
+      #
+      # Tree branch lengths must already be in Myr.
+      # ====================================================
       
-      updateSelectInput(
-        session,
-        "merge_species_2",
-        choices = species_choices
-      )
-    })
-    
-    
-    observeEvent(input$merge_species, {
-      req(input$merge_species_1, input$merge_species_2)
-      
-      if (input$merge_species_1 == input$merge_species_2) {
-        showNotification(
-          "Please select two different species.",
-          type = "error"
+      node_ages <- shiny::reactive({
+        
+        current_tree <- tree()
+        
+        depths <- ape::node.depth.edgelength(
+          current_tree
         )
-        return()
+        
+        n_tips <- ape::Ntip(current_tree)
+        
+        tree_height <- max(
+          depths[seq_len(n_tips)]
+        )
+        
+        ages <- tree_height - depths
+        
+        # Remove tiny floating-point errors.
+        
+        ages[abs(ages) < 1e-10] <- 0
+        
+        ages
+      })
+      
+      
+      # ----------------------------------------------------
+      # Parent node lookup
+      # ----------------------------------------------------
+      
+      get_parent <- function(current_tree, node) {
+        
+        parent <- current_tree$edge[
+          current_tree$edge[, 2] == node,
+          1
+        ]
+        
+        if (length(parent) == 0) {
+          return(NA_integer_)
+        }
+        
+        as.integer(parent[1])
       }
       
-      merge_pair(
-        c(
+      
+      # ====================================================
+      # 5. EXTRACT SPECIES NAMES
+      # ====================================================
+      
+      extract_species_name <- function(tip_labels) {
+        
+        cleaned <- stringr::str_replace_all(
+          tip_labels,
+          " ",
+          "_"
+        )
+        
+        matches <- stringr::str_match(
+          cleaned,
+          "^([^_]+)_(sp\\.?|[^_]+)(?:_|$)"
+        )
+        
+        species <- paste0(
+          matches[, 2],
+          "_",
+          ifelse(
+            matches[, 3] %in% c("sp", "sp."),
+            "sp.",
+            matches[, 3]
+          )
+        )
+        
+        species[is.na(matches[, 1])] <- NA_character_
+        
+        species
+      }
+      
+      
+      tip_species <- shiny::reactive({
+        
+        current_tree <- tree()
+        
+        species_names <- extract_species_name(
+          current_tree$tip.label
+        )
+        
+        tibble::tibble(
+          
+          tip_index = seq_along(
+            current_tree$tip.label
+          ),
+          
+          tip_label = current_tree$tip.label,
+          
+          species = species_names
+          
+        ) |>
+          dplyr::mutate(
+            
+            status = dplyr::case_when(
+              
+              is.na(species) ~ "Unrecognized",
+              
+              stringr::str_detect(
+                species,
+                "_sp\\.$"
+              ) ~ "Unclassified",
+              
+              TRUE ~ "Recognized"
+            )
+          )
+      })
+      
+      
+      # ====================================================
+      # 6. SPECIES MERGING
+      # ====================================================
+      
+      # Reset merges when a new tree is uploaded.
+      
+      shiny::observeEvent(input$tree_file, {
+        
+        merge_map(character())
+        
+      })
+      
+      
+      # Populate species choices.
+      
+      shiny::observe({
+        
+        species_choices <- tip_species() |>
+          dplyr::filter(
+            !is.na(species)
+          ) |>
+          dplyr::distinct(species) |>
+          dplyr::arrange(species) |>
+          dplyr::pull(species)
+        
+        shiny::updateSelectInput(
+          session,
+          "merge_species_1",
+          choices = species_choices
+        )
+        
+        shiny::updateSelectInput(
+          session,
+          "merge_species_2",
+          choices = species_choices
+        )
+      })
+      
+      
+      # Merge selected species.
+      
+      shiny::observeEvent(input$merge_species, {
+        
+        shiny::req(
           input$merge_species_1,
           input$merge_species_2
         )
-      )
-      
-      showNotification(
-        paste(
-          input$merge_species_2,
-          "merged into",
-          input$merge_species_1
-        ),
-        type = "message"
-      )
-    })
-    
-    
-    merged_tip_species <- reactive({
-      tip_data <- tip_species()
-      selected_pair <- merge_pair()
-      
-      if (is.null(selected_pair)) {
-        return(tip_data)
-      }
-      
-      tip_data |>
-        mutate(
-          species = if_else(
-            species %in% selected_pair,
-            selected_pair[[1]],
-            species
-          )
-        )
-    })
-    
-    species_groups <- reactive({
-      current_tree <- tree()
-      tip_data <- merged_tip_species()
-      
-      groups <- tip_data |>
-        filter(!is.na(species)) |>
-        group_by(species) |>
-        summarise(
-          n_tips = n(),
-          tips = list(tip_label),
-          tip_indices = list(tip_index),
-          all_unclassified = all(status == "Unclassified"),
-          .groups = "drop"
-        ) |>
-        mutate(
-          crown_node = map_int(
-            tip_indices,
-            ~ if (length(.x) > 1) {
-              ape::getMRCA(current_tree, .x)
-            } else {
-              NA_integer_
-            }
-          ),
-          
-          monophyly_percent = pmap_dbl(
-            list(species, tips, crown_node, all_unclassified),
-            function(species_name, species_tips,
-                     crown_node, unclassified) {
-              
-              if (unclassified) return(NA_real_)
-              if (length(species_tips) == 1) return(100)
-              
-              descendant_tips <- ape::extract.clade(
-                current_tree,
-                crown_node
-              )$tip.label
-              
-              descendant_data <- tip_data |>
-                filter(tip_label %in% descendant_tips)
-              
-              if (input$unclassified_handling == "ignore") {
-                descendant_data <- descendant_data |>
-                  filter(status != "Unclassified")
-              }
-              
-              100 * sum(
-                descendant_data$species == species_name,
-                na.rm = TRUE
-              ) / nrow(descendant_data)
-            }
-          ),
-          
-          status = case_when(
-            all_unclassified ~ "Unclassified",
-            n_tips == 1 ~ "Singleton",
-            monophyly_percent >= input$monophyly_threshold ~
-              "Meets threshold",
-            TRUE ~ "Below threshold"
-          )
-        )
-      groups
-    })
-    
-    
-    output$tree_summary <- renderTable({
-      current_tree <- tree()
-      
-      tibble(
-        `Tree property` = c(
-          "File",
-          "Number of tips",
-          "Number of internal nodes",
-          "Rooted",
-          "Has branch lengths"
-        ),
-        `Value` = c(
-          input$tree_file$name,
-          ape::Ntip(current_tree),
-          ape::Nnode(current_tree),
-          ape::is.rooted(current_tree),
-          !is.null(current_tree$edge.length)
-        )
-      )
-    },
-    rownames = FALSE)
-    
-    
-    intervals <- reactive({
-      current_tree <- tree()
-      
-      validate(
-        need(
-          ape::is.ultrametric(current_tree, tol = 1e-4),
-          "The uploaded tree must be ultrametric."
-        )
-      )
-      
-      depths <- ape::node.depth.edgelength(current_tree)
-      
-      tree_height <- max(
-        depths[seq_len(ape::Ntip(current_tree))]
-      )
-      
-      node_age <- tree_height - depths
-      
-      get_parent <- function(node) {
-        parent <- current_tree$edge[
-          current_tree$edge[, 2] == node,
-          1
-        ]
         
-        if (length(parent) == 0) {
-          return(NA_integer_)
+        keep <- input$merge_species_1
+        remove <- input$merge_species_2
+        
+        if (keep == remove) {
+          
+          shiny::showNotification(
+            "Select two different species.",
+            type = "error"
+          )
+          
+          return()
         }
         
-        parent[1]
-      }
-      
-      species_groups() |>
-        filter(status == "Meets threshold") |>
-        mutate(
-          stem_node = map_int(crown_node, get_parent),
-          crown_age = node_age[crown_node],
-          stem_age = node_age[stem_node],
-          crown_age = if_else(
-            abs(crown_age) < 1e-10,
-            0,
-            crown_age
-          ),
-          stem_age = if_else(
-            abs(stem_age) < 1e-10,
-            0,
-            stem_age
-          ),
-          speciation_interval = stem_age - crown_age
-        ) |>
-        filter(!is.na(stem_age)) |>
-        select(
-          species,
-          crown_age,
-          stem_age,
-          speciation_interval,
-          n_tips
-        )
-    })
-    
-    observeEvent(input$add_tree, {
-      
-      message("STEP 1: Add tree button clicked")
-      
-      showNotification(
-        "STEP 1: Button clicked",
-        type = "message",
-        duration = 5
-      )
-      
-      req(input$tree_file)
-      
-      current_tree <- tree()
-      
-      ultrametric_result <- ape::is.ultrametric(
-        current_tree,
-        tol = 1e-4
-      )
-      
-      message(
-        "STEP 2: Ultrametric = ",
-        ultrametric_result
-      )
-      
-      showNotification(
-        paste("STEP 2: Ultrametric =", ultrametric_result),
-        type = if (ultrametric_result) "message" else "error",
-        duration = 5
-      )
-      
-      if (!ultrametric_result) {
-        return()
-      }
-      
-      new_intervals <- tryCatch(
-        {
-          intervals()
-        },
-        error = function(e) {
+        current_map <- merge_map()
+        
+        # Resolve previously merged names.
+        
+        resolve_name <- function(name) {
           
-          message(
-            "STEP 3 ERROR: ",
-            conditionMessage(e)
+          if (name %in% names(current_map)) {
+            return(unname(current_map[name]))
+          }
+          
+          name
+        }
+        
+        keep <- resolve_name(keep)
+        remove <- resolve_name(remove)
+        
+        if (keep == remove) {
+          
+          shiny::showNotification(
+            "These species are already merged.",
+            type = "warning"
           )
           
-          showNotification(
-            paste(
-              "STEP 3: intervals() failed:",
-              conditionMessage(e)
+          return()
+        }
+        
+        # Update previous merges that point to
+        # the species being removed.
+        
+        current_map[
+          current_map == remove
+        ] <- keep
+        
+        current_map[remove] <- keep
+        
+        merge_map(current_map)
+        
+        shiny::showNotification(
+          paste(
+            remove,
+            "merged into",
+            keep
+          ),
+          type = "message"
+        )
+      })
+      
+      
+      # Apply species merges to tip data.
+      
+      merged_tip_species <- shiny::reactive({
+        
+        tip_data <- tip_species()
+        
+        current_map <- merge_map()
+        
+        if (length(current_map) == 0) {
+          return(tip_data)
+        }
+        
+        original_species <- tip_data$species
+        
+        matched <- match(
+          original_species,
+          names(current_map)
+        )
+        
+        has_merge <- !is.na(matched)
+        
+        tip_data$species[has_merge] <-
+          unname(
+            current_map[matched[has_merge]]
+          )
+        
+        tip_data
+      })
+      
+      
+      # ====================================================
+      # 7. SPECIES GROUPS AND MONOPHYLY
+      # ====================================================
+      
+      species_groups <- shiny::reactive({
+        
+        current_tree <- tree()
+        
+        tip_data <- merged_tip_species()
+        
+        groups <- tip_data |>
+          dplyr::filter(
+            !is.na(species)
+          ) |>
+          dplyr::group_by(species) |>
+          dplyr::summarise(
+            
+            n_tips = dplyr::n(),
+            
+            tip_indices = list(tip_index),
+            
+            all_unclassified = all(
+              status == "Unclassified"
             ),
-            type = "error",
-            duration = NULL
+            
+            .groups = "drop"
+          )
+        
+        
+        # --------------------------------------------------
+        # Crown node
+        # --------------------------------------------------
+        
+        groups$crown_node <- purrr::map_int(
+          groups$tip_indices,
+          
+          function(indices) {
+            
+            if (length(indices) < 2) {
+              return(NA_integer_)
+            }
+            
+            as.integer(
+              ape::getMRCA(
+                current_tree,
+                indices
+              )
+            )
+          }
+        )
+        
+        
+        # --------------------------------------------------
+        # Monophyly percentage
+        # --------------------------------------------------
+        
+        groups$monophyly_percent <- purrr::pmap_dbl(
+          
+          list(
+            groups$species,
+            groups$tip_indices,
+            groups$crown_node,
+            groups$all_unclassified
+          ),
+          
+          function(
+    species_name,
+    indices,
+    crown_node,
+    unclassified
+          ) {
+            
+            if (unclassified) {
+              return(NA_real_)
+            }
+            
+            if (length(indices) == 1) {
+              return(100)
+            }
+            
+            # All tips descended from the crown node.
+            
+            descendant_tips <- ape::extract.clade(
+              current_tree,
+              crown_node
+            )$tip.label
+            
+            descendant_data <- tip_data |>
+              dplyr::filter(
+                tip_label %in% descendant_tips
+              )
+            
+            if (
+              input$unclassified_handling ==
+              "ignore"
+            ) {
+              
+              descendant_data <- descendant_data |>
+                dplyr::filter(
+                  status != "Unclassified"
+                )
+            }
+            
+            if (nrow(descendant_data) == 0) {
+              return(NA_real_)
+            }
+            
+            100 * sum(
+              descendant_data$species == species_name,
+              na.rm = TRUE
+            ) / nrow(descendant_data)
+          }
+        )
+        
+        
+        # --------------------------------------------------
+        # Species eligibility
+        # --------------------------------------------------
+        
+        groups |>
+          dplyr::mutate(
+            
+            status = dplyr::case_when(
+              
+              all_unclassified ~ "Unclassified",
+              
+              n_tips == 1 ~ "Singleton",
+              
+              monophyly_percent >=
+                input$monophyly_threshold ~
+                "Meets threshold",
+              
+              TRUE ~ "Below threshold"
+            )
+          )
+      })
+      
+      
+      # ====================================================
+      # 8. GENERATE SPECIATION INTERVALS
+      # ====================================================
+      #
+      # Crown age = age of species MRCA
+      #
+      # Stem age = age of parent of species MRCA
+      #
+      # Interval duration = stem age - crown age
+      #
+      # No time bins or discretization are used.
+      # ====================================================
+      
+      intervals <- shiny::reactive({
+        
+        current_tree <- tree()
+        
+        ages <- node_ages()
+        
+        eligible <- species_groups() |>
+          dplyr::filter(
+            status == "Meets threshold"
+          )
+        
+        # Return an empty table if no species qualifies.
+        
+        if (nrow(eligible) == 0) {
+          
+          return(
+            tibble::tibble(
+              species = character(),
+              crown_age = numeric(),
+              stem_age = numeric(),
+              speciation_interval = numeric(),
+              n_tips = integer()
+            )
+          )
+        }
+        
+        eligible |>
+          dplyr::mutate(
+            
+            stem_node = purrr::map_int(
+              crown_node,
+              function(node) {
+                get_parent(current_tree, node)
+              }
+            ),
+            
+            crown_age = ages[crown_node],
+            
+            stem_age = ages[stem_node],
+            
+            speciation_interval =
+              stem_age - crown_age
+          ) |>
+          dplyr::filter(
+            
+            is.finite(crown_age),
+            
+            is.finite(stem_age),
+            
+            speciation_interval > 0
+          ) |>
+          dplyr::select(
+            
+            species,
+            
+            crown_age,
+            
+            stem_age,
+            
+            speciation_interval,
+            
+            n_tips
+          )
+      })
+      
+      
+      # ====================================================
+      # 9. ADD INTERVALS TO SAVED DATA
+      # ====================================================
+      
+      shiny::observeEvent(input$add_tree, {
+        
+        shiny::req(input$tree_file)
+        
+        new_intervals <- tryCatch(
+          
+          intervals(),
+          
+          error = function(e) {
+            
+            shiny::showNotification(
+              conditionMessage(e),
+              type = "error",
+              duration = NULL
+            )
+            
+            NULL
+          }
+        )
+        
+        if (is.null(new_intervals)) {
+          return()
+        }
+        
+        if (nrow(new_intervals) == 0) {
+          
+          shiny::showNotification(
+            "No qualifying intervals found.",
+            type = "warning"
           )
           
-          NULL
+          return()
         }
-      )
-      
-      if (is.null(new_intervals)) {
-        return()
-      }
-      
-      message(
-        "STEP 3: Calculated interval rows = ",
-        nrow(new_intervals)
-      )
-      
-      showNotification(
-        paste(
-          "STEP 3: Calculated",
-          nrow(new_intervals),
-          "intervals"
-        ),
-        type = if (nrow(new_intervals) > 0) "message" else "warning",
-        duration = 5
-      )
-      
-      if (nrow(new_intervals) == 0) {
-        return()
-      }
-      
-      new_intervals <- new_intervals |>
-        mutate(
-          tree_file = input$tree_file$name,
-          .before = 1
+        
+        new_intervals <- new_intervals |>
+          dplyr::mutate(
+            
+            tree_file = input$tree_file$name,
+            
+            .before = 1
+          )
+        
+        saved_intervals(
+          dplyr::bind_rows(
+            saved_intervals(),
+            new_intervals
+          )
         )
-      
-      saved_intervals(
-        bind_rows(
-          saved_intervals(),
-          new_intervals
+        
+        shiny::showNotification(
+          paste(
+            nrow(new_intervals),
+            "intervals added successfully."
+          ),
+          type = "message"
         )
-      )
+      })
       
-      message(
-        "STEP 4: Total saved rows = ",
-        nrow(saved_intervals())
-      )
       
-      showNotification(
-        paste(
-          "STEP 4:",
-          nrow(new_intervals),
-          "intervals added successfully"
-        ),
-        type = "message",
-        duration = 8
-      )
-    })
-    
-    
-    output$interval_preview <- renderTable({
-      validate(
-        need(
-          nrow(saved_intervals()) > 0,
-          "Upload a tree and click 'Add tree intervals'."
+      # ====================================================
+      # 10. OUTPUT TABLES
+      # ====================================================
+      
+      output$tree_summary <- shiny::renderTable({
+        
+        current_tree <- tree()
+        
+        tibble::tibble(
+          
+          `Tree property` = c(
+            "File",
+            "Number of tips",
+            "Number of internal nodes",
+            "Rooted",
+            "Ultrametric",
+            "Tree height (Myr)"
+          ),
+          
+          Value = c(
+            input$tree_file$name,
+            ape::Ntip(current_tree),
+            ape::Nnode(current_tree),
+            ape::is.rooted(current_tree),
+            ape::is.ultrametric(
+              current_tree,
+              tol = 1e-4
+            ),
+            round(max(node_ages()), 4)
+          )
         )
-      )
+        
+      }, rownames = FALSE)
       
-      saved_intervals()
-    })
-    
-    output$tip_species_preview <- renderTable({
-      tip_species()
-    },
-    rownames = FALSE)
-    
-    output$species_groups_preview <- renderTable({
-      species_groups() |>
-        mutate(
-          monophyly_percent = round(monophyly_percent, 1)
+      
+      output$interval_preview <- shiny::renderTable({
+        
+        shiny::validate(
+          shiny::need(
+            nrow(saved_intervals()) > 0,
+            "Upload a tree and click Add tree intervals."
+          )
+        )
+        
+        saved_intervals()
+        
+      }, rownames = FALSE)
+      
+      
+      output$tip_species_preview <- shiny::renderTable({
+        
+        tip_species()
+        
+      }, rownames = FALSE)
+      
+      
+      output$species_groups_preview <- shiny::renderTable({
+        
+        species_groups() |>
+          dplyr::mutate(
+            monophyly_percent = round(
+              monophyly_percent,
+              1
+            )
+          ) |>
+          dplyr::select(
+            species,
+            n_tips,
+            monophyly_percent,
+            status
+          )
+        
+      }, rownames = FALSE)
+      
+      
+      # ====================================================
+      # 11. TREE VISUALIZATION
+      # ====================================================
+      
+      output$tree_plot <- shiny::renderPlot({
+        
+        current_tree <- tree()
+        
+        tip_data <- merged_tip_species()
+        
+        plot_tree <- current_tree
+        
+        plot_tree$tip.label <- ifelse(
+          is.na(tip_data$species),
+          tip_data$tip_label,
+          tip_data$species
+        )
+        
+        graphics::par(
+          mar = c(1, 1, 1, 1)
+        )
+        
+        plot(
+          plot_tree,
+          use.edge.length = FALSE,
+          direction = "rightwards",
+          show.tip.label = TRUE,
+          cex = 0.6,
+          no.margin = TRUE
+        )
+        
+        eligible <- species_groups() |>
+          dplyr::filter(
+            status == "Meets threshold"
+          )
+        
+        if (nrow(eligible) == 0) {
+          return(invisible(NULL))
+        }
+        
+        ages <- node_ages()
+        
+        crown_nodes <- unique(
+          eligible$crown_node
+        )
+        
+        stem_nodes <- purrr::map_int(
+          crown_nodes,
+          function(node) {
+            get_parent(current_tree, node)
+          }
         ) |>
-        select(
-          species,
-          n_tips,
-          monophyly_percent,
-          status
-        )
-    },
-    rownames = FALSE)
-    
-    output$tree_plot <- renderPlot({
-      current_tree <- tree()
-      tip_data <- merged_tip_species()
-      
-      plot_tree <- current_tree
-      
-      plot_tree$tip.label <- if_else(
-        is.na(tip_data$species),
-        tip_data$tip_label,
-        tip_data$species
-      )
-      
-      get_parent <- function(node) {
-        parent <- current_tree$edge[
-          current_tree$edge[, 2] == node,
-          1
+          unique()
+        
+        crown_nodes <- crown_nodes[
+          !is.na(crown_nodes)
         ]
         
-        if (length(parent) == 0) {
-          return(NA_integer_)
+        stem_nodes <- stem_nodes[
+          !is.na(stem_nodes)
+        ]
+        
+        
+        # --------------------------------------------------
+        # Crown node labels
+        # --------------------------------------------------
+        
+        if (length(crown_nodes) > 0) {
+          
+          ape::nodelabels(
+            
+            text = paste0(
+              "C\n",
+              round(ages[crown_nodes], 2),
+              " MY"
+            ),
+            
+            node = crown_nodes,
+            
+            frame = "circle",
+            
+            bg = "white",
+            
+            cex = 0.6
+          )
         }
         
-        parent[1]
-      }
-      
-      eligible_groups <- species_groups() |>
-        filter(status == "Meets threshold") |>
-        mutate(
-          stem_node = map_int(crown_node, get_parent)
-        )
-      
-      crown_nodes <- eligible_groups$crown_node |>
-        unique() |>
-        na.omit() |>
-        as.integer()
-      
-      stem_nodes <- eligible_groups$stem_node |>
-        unique() |>
-        na.omit() |>
-        as.integer()
-      
-      par(mar = c(1, 1, 1, 1))
-      
-      plot(
-        plot_tree,
-        use.edge.length = FALSE,
-        direction = "rightwards",
-        show.tip.label = TRUE,
-        cex = 0.6,
-        no.margin = TRUE
-      )
-      
-      depths <- ape::node.depth.edgelength(current_tree)
-      
-      tree_height <- max(
-        depths[seq_len(ape::Ntip(current_tree))]
-      )
-      
-      node_age <- tree_height - depths
-      
-      crown_labels <- paste0(
-        "C\n",
-        round(node_age[crown_nodes], 2),
-        " MY"
-      )
-      
-      stem_labels <- paste0(
-        "S\n",
-        round(node_age[stem_nodes], 2),
-        " MY"
-      )
-      
-      if (length(crown_nodes) > 0) {
-        ape::nodelabels(
-          text = crown_labels,
-          node = crown_nodes,
-          frame = "circle",
-          bg = "white",
-          cex = 0.6
-        )
-      }
-      
-      if (length(stem_nodes) > 0) {
-        ape::nodelabels(
-          text = stem_labels,
-          node = stem_nodes,
-          frame = "rect",
-          bg = "white",
-          cex = 0.6
-        )
-      }
-      
-      legend(
-        "topleft",
-        legend = c("C = crown node", "S = stem node"),
-        bty = "n",
-        cex = 0.8
-      )
-    })
-    
-    
-    output$download_intervals <- downloadHandler(
-      filename = function() {
-        "combined_tree_intervals.csv"
-      },
-      content = function(file) {
-        req(nrow(saved_intervals()) > 0)
         
-        write_csv(
-          saved_intervals(),
-          file
+        # --------------------------------------------------
+        # Stem node labels
+        # --------------------------------------------------
+        
+        if (length(stem_nodes) > 0) {
+          
+          ape::nodelabels(
+            
+            text = paste0(
+              "S\n",
+              round(ages[stem_nodes], 2),
+              " MY"
+            ),
+            
+            node = stem_nodes,
+            
+            frame = "rect",
+            
+            bg = "white",
+            
+            cex = 0.6
+          )
+        }
+        
+        
+        graphics::legend(
+          
+          "topleft",
+          
+          legend = c(
+            "C = crown node",
+            "S = stem node"
+          ),
+          
+          bty = "n",
+          
+          cex = 0.8
         )
-      }
-    )
-    
-    return(saved_intervals)
-  })
+      })
+      
+      
+      # ====================================================
+      # 12. DOWNLOAD INTERVALS
+      # ====================================================
+      
+      output$download_intervals <-
+        shiny::downloadHandler(
+          
+          filename = function() {
+            "combined_tree_intervals.csv"
+          },
+          
+          content = function(file) {
+            
+            shiny::req(
+              nrow(saved_intervals()) > 0
+            )
+            
+            readr::write_csv(
+              saved_intervals(),
+              file
+            )
+          }
+        )
+      
+      
+      # ====================================================
+      # 13. RETURN INTERVALS TO ANALYZE MODULE
+      # ====================================================
+      
+      return(saved_intervals)
+      
+    }
+  )
 }
-

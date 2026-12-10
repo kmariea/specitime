@@ -1,23 +1,371 @@
-library(shiny)
-library(tidyverse)
-library(bslib)
-library(multimode)
-library(genefilter)
-library(shinycssloaders)
 
-#---Helper HRM Python files-BootmodeV3------------------------------------------
+# ============================================================
+# SpeciTimes - Analyze Species Intervals
+# ============================================================
+#
+# Frequency-based time to speciation analysis.
+#
+# 1. Discrete time-point occupancy
+#    - Default time step: 0.1 Myr
+#    - Includes zero and both interval endpoints
+#
+# 2. Kernel density estimation (KDE)
+#    - Preliminary TTS estimate
+#    - Uses expanded occupancy frequencies
+#    - Default bandwidth: 0.5 Myr
+#
+# 3. BOOTMODE / HRM
+#    - Primary TTS estimate
+#    - Uses expanded occupancy frequencies
+#    - Provides bootstrap uncertainty
+#    - Runs when requested
+#
+# Compatible with:
+#   tts_analysis_ui(id)
+#   tts_analysis_server(id, generated_intervals = NULL)
+#
+# Required:
+#   shiny, bslib, ggplot2, dplyr, tibble,
+#   readr, processx, stringr, patchwork
+#
+# Also requires bootmode_v3.py in working directory.
+#
+# ============================================================
+# ============================================================
+# 1. READ AND VALIDATE INTERVAL DATA
+# ============================================================
+
+tts_prepare_data <- function(data) {
+  
+  stopifnot(is.data.frame(data))
+  
+  if (nrow(data) == 0L) {
+    stop("No species intervals were supplied.")
+  }
+  
+  # Accept several naming conventions.
+  
+  normalized <- tolower(trimws(names(data)))
+  normalized <- gsub("[._]+", " ", normalized)
+  normalized <- gsub("\\s+", " ", normalized)
+  
+  find_column <- function(options) {
+    idx <- match(options, normalized, nomatch = 0L)
+    idx <- idx[idx > 0L]
+    
+    if (length(idx) == 0L) {
+      return(NA_character_)
+    }
+    
+    names(data)[idx[1L]]
+  }
+  
+  species_col <- find_column(
+    c("species", "sp")
+  )
+  
+  crown_col <- find_column(
+    c(
+      "crown age",
+      "crown time",
+      "crown age mya",
+      "crown age myr",
+      "crown"
+    )
+  )
+  
+  stem_col <- find_column(
+    c(
+      "stem age",
+      "stem time",
+      "stem age mya",
+      "stem age myr",
+      "stem"
+    )
+  )
+  
+  if (
+    is.na(crown_col) ||
+    is.na(stem_col)
+  ) {
+    stop(
+      paste(
+        "CSV requires crown_age and stem_age",
+        "(or equivalent crown/stem column names)."
+      )
+    )
+  }
+  
+  # Species labels are optional for interval analysis.
+  
+  if (is.na(species_col)) {
+    data$species <- paste0(
+      "Interval_",
+      seq_len(nrow(data))
+    )
+  } else {
+    data$species <- as.character(
+      data[[species_col]]
+    )
+  }
+  
+  data$crown_age <- suppressWarnings(
+    as.numeric(data[[crown_col]])
+  )
+  
+  data$stem_age <- suppressWarnings(
+    as.numeric(data[[stem_col]])
+  )
+  
+  if (
+    any(!is.finite(data$crown_age)) ||
+    any(!is.finite(data$stem_age))
+  ) {
+    stop("Crown and stem ages must be numeric and finite.")
+  }
+  
+  if (any(data$crown_age < 0)) {
+    stop("Crown ages cannot be negative.")
+  }
+  
+  if (any(data$stem_age <= data$crown_age)) {
+    stop("Each stem age must exceed its crown age.")
+  }
+  
+  data |>
+    dplyr::mutate(
+      interval_id = dplyr::row_number(),
+      species = ifelse(
+        is.na(species) | species == "",
+        paste0("Interval_", interval_id),
+        species
+      )
+    )
+}
+
+
+# ============================================================
+# 2. KERNEL DENSITY ESTIMATION (KDE)
+# ============================================================
+#
+# Uses the expanded frequency-bin data to estimate
+# a preliminary mode while BOOTMODE runs.
+#
+# Default Gaussian bandwidth = 0.5 Myr.
+# ============================================================
+
+tts_kde <- function(
+    data,
+    bandwidth = 0.5
+) {
+  
+  kde <- stats::density(
+    data,
+    bw = bandwidth,
+    kernel = "gaussian",
+    from = 0,
+    n = 4096
+  )
+  
+  peak_idx <- which.max(kde$y)
+  
+  list(
+    
+    curve = tibble::tibble(
+      time = kde$x,
+      density = kde$y
+    ),
+    
+    mode = kde$x[peak_idx],
+    
+    max_density = kde$y[peak_idx],
+    
+    bandwidth = kde$bw
+  )
+}
+
+# ============================================================
+# 3. DISCRETE TIME-POINT OCCUPANCY
+# ============================================================
+#
+# Default grid:
+#   0.0, 0.1, 0.2, 0.3, ... Myr
+#
+# A time point is counted when:
+#   crown_age <= time_point <= stem_age
+#
+# Values are repeated according to occupancy
+# before passing them to BOOTMODE.
+#
+# A difference array avoids scanning every interval
+# separately for every time point.
+# ============================================================
+
+tts_discrete_frequencies <- function(
+    data,
+    time_step = 0.1
+) {
+  
+  if (
+    length(time_step) != 1L ||
+    !is.finite(time_step) ||
+    time_step <= 0
+  ) {
+    stop("Time step must be positive.")
+  }
+  
+  n_points <- ceiling(max(data$stem_age) / time_step) + 1
+  
+  if (
+    !is.finite(n_points) ||
+    n_points < 1 ||
+    n_points > 1000000
+  ) {
+    stop("Invalid grid size. Check intervals or time step.")
+  }
+  
+  n_points <- as.integer(n_points)
+  
+  time_points <- round(
+    (seq_len(n_points) - 1L) * time_step,
+    6
+  )
+  
+  first <- findInterval(
+    data$crown_age,
+    time_points,
+    left.open = TRUE
+  ) + 1L
+  
+  last <- findInterval(
+    data$stem_age,
+    time_points
+  )
+  
+  first <- pmax(first, 1L)
+  
+  eligible <- first <= last &
+    first <= n_points &
+    last >= 1L
+  
+  differences <- tabulate(
+    first[eligible],
+    nbins = n_points + 1L
+  ) -
+    tabulate(
+      last[eligible] + 1L,
+      nbins = n_points + 1L
+    )
+  
+  frequency <- head(
+    cumsum(differences),
+    n_points
+  )
+  
+  tibble::tibble(
+    
+    time_point = time_points,
+    
+    frequency = frequency,
+    
+    cumulative_frequency = cumsum(frequency)
+  )
+}
+
+
+tts_expand_discrete <- function(point_data) {
+  
+  positive <- point_data |>
+    dplyr::filter(frequency > 0)
+  
+  if (nrow(positive) == 0L) {
+    stop(
+      "No discrete points fall within the intervals."
+    )
+  }
+  
+  total <- sum(positive$frequency)
+  
+  if (total > 5000000) {
+    stop(
+      paste(
+        "BOOTMODE input would exceed five million",
+        "values. Use a larger time step."
+      )
+    )
+  }
+  
+  rep(
+    positive$time_point,
+    times = positive$frequency
+  )
+}
+
+tts_interval_map <- function(data) {
+  
+  boundaries <- sort(
+    unique(c(data$crown_age, data$stem_age))
+  )
+  
+  starts <- head(boundaries, -1L)
+  ends <- tail(boundaries, -1L)
+  
+  midpoints <- starts + (ends - starts) / 2
+  
+  overlap <- findInterval(
+    midpoints,
+    sort(data$crown_age)
+  ) -
+    findInterval(
+      midpoints,
+      sort(data$stem_age)
+    )
+  
+  dplyr::bind_rows(
+    
+    lapply(seq_len(nrow(data)), function(i) {
+      
+      included <- starts >= data$crown_age[i] &
+        ends <= data$stem_age[i]
+      
+      tibble::tibble(
+        xmin = starts[included],
+        xmax = ends[included],
+        interval_index = i,
+        overlap = overlap[included]
+      )
+    })
+  )
+}
+
+# ============================================================
+# 4. BOOTMODE PYTHON INTERFACE
+# ============================================================
+#
+# Retains bootmode_v3.py and the original
+# nested outer/inner bootstrap calculation.
+# ============================================================
 
 run_hrm_python <- function(
     values,
     outer_iterations,
-    inner_iterations
+    inner_iterations,
+    progress_callback = NULL
 ) {
   
-  # Temporary data file: one number per row
   data_file <- tempfile(fileext = ".txt")
+  output_file <- tempfile(fileext = ".csv")
+  response_file <- tempfile(fileext = ".txt")
+  
+  on.exit(
+    unlink(
+      c(data_file, output_file, response_file)
+    ),
+    add = TRUE
+  )
   
   writeLines(
-    as.character(na.omit(values)),
+    as.character(stats::na.omit(values)),
     data_file
   )
   
@@ -27,17 +375,13 @@ run_hrm_python <- function(
     mustWork = TRUE
   )
   
-  # Temporary CSV where BOOTMODE saves its results
-  output_file <- tempfile(fileext = ".csv")
-  
   output_file <- normalizePath(
     output_file,
     winslash = "/",
     mustWork = FALSE
   )
   
-  # Answers to BOOTMODE's prompts
-  response_file <- tempfile(fileext = ".txt")
+  # Exact response order required by bootmode_v3.py.
   
   writeLines(
     c(
@@ -51,65 +395,133 @@ run_hrm_python <- function(
     response_file
   )
   
-  response_file <- normalizePath(
-    response_file,
-    winslash = "/",
-    mustWork = TRUE
-  )
-  
   python_script <- normalizePath(
     "bootmode_v3.py",
     winslash = "/",
     mustWork = TRUE
   )
   
-  python_commands <- if (.Platform$OS.type == "windows") {
+  candidates <- if (.Platform$OS.type == "windows") {
     c("python", "python3")
   } else {
     c("python3", "python")
   }
-
-  python_locations <- unname(Sys.which(python_commands))
-  python_exe <- python_locations[python_locations != ""][1]
   
-  if (length(python_exe) == 0 || is.na(python_exe)) {
-    stop("Python 3 could not be found on the server.")
+  locations <- unname(Sys.which(candidates))
+  locations <- locations[nzchar(locations)]
+  
+  if (length(locations) == 0L) {
+    stop("Python could not be found.")
   }
   
   python_exe <- normalizePath(
-    python_exe,
+    locations[1],
     winslash = "/",
     mustWork = TRUE
   )
   
-  on.exit(
-    unlink(c(
-      data_file,
-      response_file,
-      output_file
-    )),
-    add = TRUE
-  )
-  
-  result <- system2(
+  proc <- processx::process$new(
     command = python_exe,
-    args = shQuote(python_script),
+    args = c("-u", python_script),
     stdin = response_file,
-    stdout = TRUE,
-    stderr = TRUE
+    stdout = "|",
+    stderr = "|"
   )
   
-  status <- attr(result, "status")
+  output_log <- character()
+  progress_buffer <- ""
   
-  if (!is.null(status) && status != 0) {
-    stop(paste(result, collapse = "\n"))
+  last_outer <- NA_integer_
+  last_inner <- NA_integer_
+  
+  read_chunks <- function() {
+    
+    chunks <- c(
+      proc$read_output(),
+      proc$read_error()
+    )
+    
+    paste0(chunks, collapse = "")
+  }
+  
+  while (proc$is_alive()) {
+    
+    proc$poll_io(100)
+    
+    chunk <- read_chunks()
+    
+    if (!nzchar(chunk)) {
+      next
+    }
+    
+    output_log <- c(output_log, chunk)
+    
+    progress_buffer <- paste0(
+      progress_buffer,
+      chunk
+    )
+    
+    clean <- stringr::str_replace_all(
+      progress_buffer,
+      "\033\\[[0-9;?]*[ -/]*[@-~]",
+      ""
+    )
+    
+    matches <- stringr::str_match_all(
+      clean,
+      "outer\\s+(\\d+)/(\\d+),\\s*inner\\s+(\\d+)/(\\d+)"
+    )[[1]]
+    
+    if (nrow(matches) > 0L) {
+      
+      latest <- matches[nrow(matches), ]
+      
+      current_outer <- as.integer(latest[2])
+      current_inner <- as.integer(latest[4])
+      
+      changed <-
+        is.na(last_outer) ||
+        is.na(last_inner) ||
+        current_outer != last_outer ||
+        current_inner != last_inner
+      
+      if (changed && !is.null(progress_callback)) {
+        
+        progress_callback(
+          outer = current_outer,
+          inner = current_inner
+        )
+      }
+      
+      last_outer <- current_outer
+      last_inner <- current_inner
+    }
+    
+    if (nchar(progress_buffer) > 10000L) {
+      progress_buffer <- substr(
+        progress_buffer,
+        nchar(progress_buffer) - 5000L,
+        nchar(progress_buffer)
+      )
+    }
+  }
+  
+  output_log <- c(
+    output_log,
+    read_chunks()
+  )
+  
+  status <- proc$get_exit_status()
+  
+  if (!is.null(status) && status != 0L) {
+    stop(paste(output_log, collapse = "\n"))
   }
   
   if (!file.exists(output_file)) {
     stop(
       paste(
-        "BOOTMODE did not create its results CSV.",
-        paste(result, collapse = "\n")
+        "BOOTMODE did not create its output CSV.",
+        paste(output_log, collapse = "\n")
       )
     )
   }
@@ -119,171 +531,183 @@ run_hrm_python <- function(
     show_col_types = FALSE
   )
 }
-#---UI--------------------------------------------------------------------------
+
+
+# ============================================================
+# 5. USER INTERFACE
+# ============================================================
+
 tts_analysis_ui <- function(id) {
-  ns <- NS(id)
   
-  tagList(
-    h2("Time to Speciation Interval Analysis"),
+  ns <- shiny::NS(id)
+  
+  shiny::tagList(
     
-    sidebarLayout(
-      sidebarPanel(
-        fileInput(
+    shiny::h2(
+      "Time to Speciation Interval Analysis"
+    ),
+    
+    shiny::sidebarLayout(
+      
+      shiny::sidebarPanel(
+        
+        shiny::fileInput(
           ns("file"),
-          label = span(
-            "Upload CSV",
-            tooltip(
-              bsicons::bs_icon(
-                "info-circle",
-                title = "About file format"
-              ),
-              "Requires a .csv file with headers: species, crown_age, and stem_age.",
-              placement = "right"
-            )
-          ),
+          "Upload interval CSV",
           accept = ".csv"
         ),
         
-        numericInput(
+        shiny::helpText(
+          "Upload species, crown_age and stem_age columns."
+        ),
+        
+        shiny::tags$hr(),
+        
+        shiny::h4("Frequency distribution"),
+        
+        shiny::numericInput(
           ns("binwidth"),
-          label = span(
-            "Time step (Myr)",
-            tooltip(
-              bsicons::bs_icon(
-                "info-circle",
-                title = "About binwidth"
-              ),
-              "Determines the width of the time bins.",
-              "Each species is counted in every bin overlapped by its crown-to-stem interval.",
-              "For example, 5–8 Myr with 1 Myr bins contributes to 5–6, 6–7, and 7–8.",
-              "An interval ending after 8 Myr, such as 5.1–8.1, also contributes to 8–9.",
-              placement = "right"
-            )
-          ),
-          value = 1,
+          "Time step (Myr)",
+          value = 0.1,
           min = 0.01,
-          step = 0.05
+          step = 0.01
         ),
         
-        numericInput(
-          ns("bootstrap"),
-          label = span(
-            "Bootstrap replicates",
-            tooltip(
-              bsicons::bs_icon(
-                "info-circle",
-                title = "About bootstrap"
-              ),
-              "Number of bootstrap replicates used for the half-range mode (HRM).",
-              "HRM resamples species intervals and provides a 95% confidence interval.",
-              placement = "right"
-            )
-          ),
-          value = 500,
-          min = 10,
-          step = 1
+        shiny::tags$hr(),
+        
+        shiny::h4("Preliminary KDE"),
+        
+        shiny::numericInput(
+          ns("kde_bandwidth"),
+          "KDE bandwidth (Myr)",
+          value = 0.5,
+          min = 0.001,
+          step = 0.1
         ),
         
-        numericInput(
+        shiny::strong("Preliminary TTS estimate"),
+        
+        shiny::textOutput(
+          ns("preliminary_kde")
+        ),
+        
+        shiny::br(),
+        
+        shiny::tags$hr(),
+        
+        shiny::h4("BOOTMODE / HRM"),
+        
+        shiny::numericInput(
           ns("bootmode_outer"),
-          "BOOTMODE outer bootstrap iterations",
-          value = 100,
+          "BOOTMODE outer iterations",
+          value = 1000,
           min = 100,
           step = 100
         ),
         
-        numericInput(
+        shiny::numericInput(
           ns("bootmode_inner"),
-          "BOOTMODE inner bootstrap iterations",
-          value = 500,
+          "BOOTMODE inner iterations",
+          value = 1000,
           min = 10,
           step = 10
         ),
         
-        radioButtons(
+        shiny::actionButton(
+          ns("start_analysis"),
+          "Start BOOTMODE analysis"
+        ),
+        
+        shiny::tags$hr(),
+        
+        shiny::h4("Figure settings"),
+        
+        shiny::radioButtons(
           ns("y_type"),
-          "Y-axis",
-          choices = c("Density", "Histogram"),
+          "Main figure",
+          choices = c(
+            "Kernel density estimate" = "Density",
+            "Frequency histogram" = "Histogram"
+          ),
           selected = "Density"
         ),
         
-        sliderInput(
-          ns("x_limits"),
-          label = span(
-            "X-axis limits",
-            tooltip(
-              bsicons::bs_icon(
-                "info-circle",
-                title = "About slider bar"
-              ),
-              "Changes the visible range of the plots.",
-              "Does not change the mode calculations.",
-              placement = "right"
-            )
-          ),
-          min = 0,
-          max = 500,
-          value = c(0, 1),
-          step = 1
+        shiny::checkboxInput(
+          ns("show_intervals"),
+          "Show individual intervals and overlap colors",
+          value = FALSE
         ),
         
-        div(
-          style = "display: flex; flex-direction: column; gap: 10px;",
-          
-          downloadButton(
-            ns("download_data"),
-            "Download interval CSV"
-          ),
-          
-          downloadButton(
-            ns("download_plot"),
-            "Download plot"
-          ),
-          
-          downloadButton(
-            ns("download_bootmode"),
-            "Download BOOTMODE stats"
-          )
+        shiny::sliderInput(
+          ns("x_limits"),
+          "X-axis limits (Myr)",
+          min = 0,
+          max = 500,
+          value = c(0, 500),
+          step = 0.1
+        ),
+        
+        shiny::tags$hr(),
+        
+        shiny::downloadButton(
+          ns("download_data"),
+          "Download interval CSV"
+        ),
+        
+        shiny::br(),
+        shiny::br(),
+        
+        shiny::downloadButton(
+          ns("download_plot"),
+          "Download plot"
+        ),
+        
+        shiny::br(),
+        shiny::br(),
+        
+        shiny::downloadButton(
+          ns("download_bootmode"),
+          "Download BOOTMODE statistics"
         )
       ),
       
-      mainPanel(
-        accordion(
-          accordion_panel(
+      shiny::mainPanel(
+        
+        bslib::accordion(
+          
+          bslib::accordion_panel(
             "TTS interval plot",
-            plotOutput(
+            shiny::plotOutput(
               ns("tts_plot"),
-              height = "500px"
+              height = "750px"
             )
           ),
           
-          accordion_panel(
+          bslib::accordion_panel(
+            "TTS estimates",
+            shiny::tableOutput(
+              ns("quick_estimates")
+            ),
+            shiny::textOutput(
+              ns("bootmode_status")
+            ),
+            shiny::tableOutput(
+              ns("tts_mode_table")
+            )
+          ),
+          
+          bslib::accordion_panel(
             "Data preview",
-            div(
-              style = "overflow-x: auto; width: 100%;",
-              tableOutput(ns("preview"))
+            shiny::tableOutput(
+              ns("preview")
             )
           ),
           
-          accordion_panel(
-            "TTS estimate",
-            div(
-              style = "overflow-x: auto; width: 100%;",
-              
-              p(
-                "Calculating bootstrap estimates may take a few moments."
-              ),
-              
-              shinycssloaders::withSpinner(
-                tableOutput(ns("tts_mode_table")),
-                type = 4
-              )
-            )
-          ),
-          
-          accordion_panel(
+          bslib::accordion_panel(
             "Methods",
-            tableOutput(ns("methods_table"))
+            shiny::tableOutput(
+              ns("methods_table")
+            )
           ),
           
           open = "TTS interval plot",
@@ -295,580 +719,680 @@ tts_analysis_ui <- function(id) {
 }
 
 
-#-------------------------------------------------------------------------------
+# ============================================================
+# 6. SERVER
+# ============================================================
 
-
-tts_analysis_server <- function(id, generated_intervals = NULL) {
-  moduleServer(id, function(input, output, session) {
+tts_analysis_server <- function(
+    id,
+    generated_intervals = NULL
+) {
   
-  tts_data <- reactive({
-    #requires data input from user
-    data <- if (!is.null(input$file)) {
+  shiny::moduleServer(
+    id,
+    function(input, output, session) {
       
-      read_csv(
-        input$file$datapath,
-        show_col_types = FALSE
-      )
+      # ====================================================
+      # 6A. INPUT DATA
+      # ====================================================
       
-    } else {
-      
-      req(!is.null(generated_intervals))
-      
-      generated_data <- generated_intervals()
-      
-      req(
-        !is.null(generated_data),
-        nrow(generated_data) > 0
-      )
-      
-      generated_data
-    }
-    
-    lower_names <- tolower(names(data))
-    
-    species_options <- c("species", "sp.", "sp")
-    crown_options <- c(
-      "crown_age",
-      "crown_time",
-      "crown age (mya)",
-      "crown age",
-      "crown_age_mya",
-      "crown"
-    )
-    stem_options <- c(
-      "stem_age",
-      "stem_time",
-      "stem age (mya)",
-      "stem age",
-      "stem_age_mya",
-      "stem"
-    )
-    
-    species_match <- match(species_options, lower_names, nomatch = 0)
-    crown_match <- match(crown_options, lower_names, nomatch = 0)
-    stem_match <- match(stem_options, lower_names, nomatch = 0)
-    
-    species_col <- names(data)[species_match[species_match > 0][1]]
-    crown_col <- names(data)[crown_match[crown_match > 0][1]]
-    stem_col <- names(data)[stem_match[stem_match > 0][1]]
-    
-    
-    if (any(is.na(c(species_col, crown_col, stem_col)))) {
-      stop(
-        paste(
-          "CSV must contain:",
-          "species or Species;",
-          "crown, crown_time, crown_age, or Crown Age (mya);",
-          "stem, stem_time, stem_age, or Stem Age (mya)."
-        )
-      )
-    }
-    
-    data <- data |>
-      rename(
-        species = all_of(species_col),
-        crown_age = all_of(crown_col),
-        stem_age = all_of(stem_col)
-      ) |>
-      mutate(
-        crown_age = as.numeric(crown_age),
-        stem_age = as.numeric(stem_age)
-      )
-    
-    validate(
-      need(
-        all(is.finite(data$crown_age)) &&
-          all(is.finite(data$stem_age)),
-        "Crown and stem ages must be numeric."
-      ),
-      need(
-        all(data$crown_age >= 0),
-        "Crown ages cannot be negative."
-      ),
-      need(
-        all(data$stem_age > data$crown_age),
-        "Each stem age must be older than its crown age."
-      )
-    )
-    
-    data |>
-      mutate(row_id = row_number())
-  
-  })
-  
-#---Objects that calculate species bins-----------------------------------------
-  
-
-  # Reproduce the Excel time-point frequency calculation
-  tts_point_frequencies <- reactive({
-    data <- tts_data()
-    time_step <- input$binwidth
-    
-    req(
-      nrow(data) > 0,
-      is.finite(time_step),
-      time_step > 0
-    )
-    
-    max_time <- ceiling(
-      max(data$stem_age, na.rm = TRUE) / time_step
-    ) * time_step
-    
-    time_points <- seq(
-      from = time_step,
-      to = max_time,
-      by = time_step
-    ) |>
-      round(digits = 12)
-    
-    frequencies <- vapply(
-      time_points,
-      function(time) {
-        sum(
-          time > data$crown_age &
-            time < data$stem_age,
-          na.rm = TRUE
-        )
-      },
-      integer(1)
-    )
-    
-    tibble(
-      time_point = time_points,
-      frequency = frequencies,
-      cumulative_frequency = cumsum(frequencies)
-    )
-  })
-  
-  
-  # Reproduce the Excel column named Final
-  bootmode_final <- reactive({
-    point_data <- tts_point_frequencies()
-    
-    final_values <- rep(
-      point_data$time_point,
-      times = point_data$frequency
-    )
-    
-    validate(
-      need(
-        length(final_values) > 0,
-        "No time points occur inside the supplied crown–stem intervals."
-      )
-    )
-    
-    tibble(Final = final_values)
-  })
-  
-  observeEvent(
-    list(tts_data(), input$binwidth),
-    {
-      data <- tts_data()
-      
-      x_max <- ceiling(
-        max(data$stem_age, na.rm = TRUE)
-      )
-      
-      updateSliderInput(
-        session,
-        "x_limits",
-        min = 0,
-        max = x_max,
-        value = c(0, x_max),
-        step = 1
-      )
-    }
-  )
-
-#-------------------------------------------------------------------------------
-  
-  density_peak <- reactive({
-    density_values <- bootmode_final() |>
-      pull(Final)
-    
-    validate(
-      need(
-        length(unique(density_values)) > 1,
-        "At least two distinct occupied time points are required."
-      )
-    )
-    
-    d <- density(
-      density_values,
-      na.rm = TRUE
-    )
-    
-    peak_time <- d$x[which.max(d$y)]
-    
-    message(
-      sprintf(
-        "Preliminary smooth-density TTS peak: %.2f Mya",
-        peak_time
-      )
-    )
-    
-    tibble(
-      peak_time = peak_time,
-      max_density = max(d$y)
-    )
-  })
-  
-  tts_mode <- reactive({
-    tts_point_frequencies() |>
-      filter(
-        frequency > 0,
-        frequency == max(frequency, na.rm = TRUE)
-      )
-  })
-  
-  hrm_result <- reactive({
-    bootmode_values <- bootmode_final() |>
-      pull(Final)
-    
-    run_hrm_python(
-      values = bootmode_values,
-      outer_iterations = as.integer(input$bootmode_outer),
-      inner_iterations = as.integer(input$bootmode_inner)
-    )
-  })
-  
-  bootstrap_hrm <- reactive({
-    data <- tts_data()
-    time_step <- input$binwidth
-    n_boot <- as.integer(input$bootstrap)
-    
-    req(
-      nrow(data) > 0,
-      is.finite(time_step),
-      time_step > 0,
-      is.finite(n_boot),
-      n_boot > 0
-    )
-    
-    set.seed(7)
-    
-    bootstrap_modes <- replicate(n_boot, {
-      
-      # Resample whole species intervals
-      boot_data <- data |>
-        slice_sample(
-          n = nrow(data),
-          replace = TRUE
-        )
-      
-      max_time <- ceiling(
-        max(boot_data$stem_age, na.rm = TRUE) / time_step
-      ) * time_step
-      
-      time_points <- seq(
-        from = time_step,
-        to = max_time,
-        by = time_step
-      ) |>
-        round(digits = 12)
-      
-      frequencies <- vapply(
-        time_points,
-        function(time) {
-          sum(
-            time > boot_data$crown_age &
-              time < boot_data$stem_age,
-            na.rm = TRUE
+      tts_data <- shiny::reactive({
+        
+        if (!is.null(input$file)) {
+          
+          raw <- readr::read_csv(
+            input$file$datapath,
+            show_col_types = FALSE
           )
-        },
-        integer(1)
-      )
-      
-      final_values <- rep(
-        time_points,
-        times = frequencies
-      )
-      
-      if (length(final_values) == 0) {
-        return(NA_real_)
-      }
-      
-      genefilter::half.range.mode(final_values)
-    })
-    
-    bootstrap_modes <- bootstrap_modes[
-      is.finite(bootstrap_modes)
-    ]
-    
-    validate(
-      need(
-        length(bootstrap_modes) > 0,
-        "No valid R bootstrap estimates were produced."
-      )
-    )
-    
-    tibble(
-      hrm_mode = mean(bootstrap_modes),
-      ci_lower = unname(
-        quantile(bootstrap_modes, 0.025)
-      ),
-      ci_upper = unname(
-        quantile(bootstrap_modes, 0.975)
-      ),
-      standard_error = sd(bootstrap_modes)
-    )
-  })
-  
-  locmode_result <- reactive({
-    x <- bootmode_final() |>
-      pull(Final)
-    
-    fit <- multimode::locmodes(
-      data = x,
-      mod0 = 1,
-      display = FALSE
-    )
-    
-    tibble(
-      peak_time = fit$locations[1],
-      max_density = fit$fvalue[1]
-    )
-  })
-  
-  output$preview <- renderTable({
-    head(tts_data(), 10)
-  })
-  
-  tts_plot_object <- reactive({
-    final_data <- bootmode_final()
-    point_data <- tts_point_frequencies() |>
-      filter(frequency > 0)
-    
-    mode_points <- tts_mode()
-    peak <- density_peak()
-    
-    if (input$y_type == "Density") {
-      
-      ggplot(final_data, aes(x = Final)) +
-        geom_density(linewidth = 1, fill = "turquoise") +
-        geom_vline(
-          xintercept = peak$peak_time,
-          linetype = "dashed",
-          linewidth = 1
-        ) +
-        coord_cartesian(xlim = input$x_limits) +
-        theme_classic() +
-        labs(
-          x = "Interval times (my)",
-          y = "Density",
-          title = "TTS interval density through time"
-          )+
-        theme_classic(base_size = 12) +
-        theme(
-          axis.title.x = element_text(size = 12),
-          axis.title.y = element_text(size = 12),
-          axis.text.x = element_text(size = 12),
-          axis.text.y = element_text(size = 12),
-          plot.title = element_text(
-            size = 12,
-            hjust = 0.5
-          )
-        )
-      
-    } else {
-      
-      ggplot(
-        point_data,
-        aes(x = time_point, y = frequency)
-      ) +
-        geom_col(
-          width = input$binwidth,
-          fill = "turquoise",
-          color = NA
-        ) +
-        geom_vline(
-          data = mode_points,
-          aes(xintercept = time_point),
-          linetype = "dashed",
-          linewidth = 1
-        ) +
-        coord_cartesian(xlim = input$x_limits) +
-        theme_classic() +
-        labs(
-          x = "Time before present (mya)",
-          y = "Number of species intervals",
-          title = "TTS interval occupancy through time"
-          )+
-        theme_classic(base_size = 12) +
-        theme(
-          axis.title.x = element_text(size = 12),
-          axis.title.y = element_text(size = 12),
-          axis.text.x = element_text(size = 12),
-          axis.text.y = element_text(size = 12),
-          plot.title = element_text(
-            size = 12,
-            hjust = 0.5
-          )
-        )
-    }
-  })
-  
-  output$tts_plot <- renderPlot({
-    tts_plot_object()
-  })
-  
-  output$tts_mode_table <- renderTable({
-    mode_bin <- tts_mode()
-    peak <- density_peak()
-    hrm <- bootstrap_hrm()
-    
-    bootmode <- hrm_result() |>
-      slice(1)
-    
-    n_modes <- nrow(mode_bin)
-    
-    results <- mode_bin |>
-      mutate(
-        `Binned mode` = if (n_modes == 1) {
-          "Unique mode"
+          
         } else {
-          paste0(
-            "Tied mode ",
-            seq_len(n_modes),
-            " of ",
-            n_modes
+          
+          shiny::req(
+            !is.null(generated_intervals)
+          )
+          
+          raw <- generated_intervals()
+          
+          shiny::req(
+            !is.null(raw),
+            nrow(raw) > 0L
           )
         }
-      ) |>
-      transmute(
-        `Binned mode` = `Binned mode`,
-        `Modal time point (Mya)` = time_point,
-        `Species interval frequency` = frequency,
         
-        `Smooth density peak (Mya)` =
-          round(peak$peak_time, 2),
-        
-        `R bootstrap HRM estimate (Mya)` =
-          round(hrm$hrm_mode, 2),
-        
-        `R bootstrap HRM 95% CI lower` =
-          round(hrm$ci_lower, 2),
-        
-        `R bootstrap HRM 95% CI upper` =
-          round(hrm$ci_upper, 2),
-        
-        `R bootstrap HRM SE` =
-          round(hrm$standard_error, 2),
-        
-        `BOOTMODE occupancy HRM estimate (Mya)` =
-          round(bootmode$mode, 2),
-        
-        `BOOTMODE 95% CI lower` =
-          round(bootmode$ci_low_2_5_percent, 2),
-        
-        `BOOTMODE 95% CI upper` =
-          round(bootmode$ci_high_97_5_percent, 2),
-        
-        `BOOTMODE bootstrap SE` =
-          round(bootmode$bootstrap_std_error, 2)
-      )
-    
-    if (n_modes > 1) {
-      results[2:n_modes, 5:ncol(results)] <- NA
-    }
-    
-    results
-  },
-  rownames = FALSE,
-  na = "")
-  
-  
-  output$methods_table <- renderTable({
-    tibble(
-      `Method component` = c(
-        "Input species intervals",
-        "Time step",
-        "Occupancy mode",
-        "Smooth density",
-        "BOOTMODE input",
-        "BOOTMODE outer iterations",
-        "BOOTMODE inner iterations",
-        "R bootstrap unit",
-        "R bootstrap replicates",
-        "Confidence intervals"
-      ),
-      `Summary` = c(
-        nrow(tts_data()),
-        paste0(input$binwidth, " Myr"),
-        paste(
-          "Time point or tied time points with the greatest",
-          "crown–stem interval occupancy"
-        ),
-        paste(
-          "Kernel density calculated from time points repeated",
-          "according to crown–stem interval occupancy"
-        ),
-        paste(
-          "Time points repeated according to",
-          "crown–stem interval occupancy"
-        ),
-        input$bootmode_outer,
-        input$bootmode_inner,
-        paste(
-          "Species intervals resampled, followed by reconstruction",
-          "of the time-point occupancy distribution"
-        ),
-        input$bootstrap,
-        "95% percentile intervals"
-      )
-    )
-  },
-  rownames = FALSE)
-  
-  
-  output$download_data <- downloadHandler(
-    filename = function() {
-      "tts_intervals.csv"
-    },
-    content = function(file) {
-      write_csv(tts_data(), file)
-    }
-  )
-  
-  output$download_bootmode <- downloadHandler(
-    filename = function() {
-      paste0(
-        "bootmode_statistics_",
-        Sys.Date(),
-        ".csv"
-      )
-    },
-    
-    content = function(file) {
-      bootmode_stats <- hrm_result() |>
-        select(-source_file)
+        tts_prepare_data(raw)
+      })
       
-      write_csv(
-        bootmode_stats,
-        file
-      )
+      # Set x-axis extent after data arrives.
+      
+      shiny::observeEvent(tts_data(), {
+        
+        data <- tts_data()
+        
+        max_age <- max(data$stem_age)
+        
+        slider_step <- if (max_age <= 10) {
+          0.5
+        } else if (max_age <= 50) {
+          5
+        } else if (max_age <= 100) {
+          10
+        } else if (max_age <= 500) {
+          50
+        } else {
+          100
+        }
+        
+        max_age <- ceiling(max_age / slider_step) * slider_step
+        
+        shiny::updateSliderInput(
+          session,
+          "x_limits",
+          min = 0,
+          max = max_age,
+          value = c(0, max_age),
+          step = 0.1
+        )
+        
+      }, ignoreInit = FALSE)
+      
+      
+      # ====================================================
+      # 6B. DISCRETE FREQUENCIES AND PRELIMINARY KDE
+      # ====================================================
+      
+      preliminary_point_frequencies <- shiny::reactive({
+        
+        tts_discrete_frequencies(
+          tts_data(),
+          time_step = input$binwidth
+        )
+      })
+      
+      expanded_values <- shiny::reactive({
+        
+        tts_expand_discrete(
+          preliminary_point_frequencies()
+        )
+      })
+      
+      kde_result <- shiny::reactive({
+        
+        tts_kde(
+          expanded_values(),
+          bandwidth = input$kde_bandwidth
+        )
+      })
+      
+      output$preliminary_kde <- shiny::renderText({
+        
+        result <- kde_result()
+        
+        paste0(
+          round(result$mode, 3),
+          " Myr"
+        )
+      })
+      
+      output$quick_estimates <- shiny::renderTable({
+        
+        kde <- kde_result()
+        
+        tibble::tibble(
+          
+          Method = "Preliminary KDE",
+          
+          `TTS (Myr)` = round(kde$mode, 3),
+          
+          Details = paste0(
+            "Bandwidth: ",
+            kde$bandwidth,
+            " Myr"
+          )
+        )
+        
+      }, rownames = FALSE)
+      
+      # ====================================================
+      # 6D. BOOTMODE
+      # ====================================================
+      
+      analysis_run <- shiny::reactiveVal(NULL)
+      hrm_result <- shiny::reactiveVal(NULL)
+      
+      shiny::observeEvent(input$start_analysis, {
+        
+        # Clear previous results.
+        
+        hrm_result(NULL)
+        
+        # Capture current data and settings.
+        
+        run <- list(
+          data = tts_data(),
+          time_step = input$binwidth,
+          outer = as.integer(input$bootmode_outer),
+          inner = as.integer(input$bootmode_inner)
+        )
+        
+        analysis_run(run)
+        
+        # Generate BOOTMODE input.
+        
+        frequencies <- tts_discrete_frequencies(
+          run$data,
+          time_step = run$time_step
+        )
+        
+        values <- tts_expand_discrete(frequencies)
+        
+        # Execute BOOTMODE.
+        
+        result <- shiny::withProgress(
+          
+          message = "Running BOOTMODE",
+          value = 0,
+          min = 0,
+          max = run$outer,
+          
+          {
+            
+            run_hrm_python(
+              
+              values = values,
+              
+              outer_iterations = run$outer,
+              
+              inner_iterations = run$inner,
+              
+              progress_callback = function(outer, inner) {
+                
+                progress <- (outer - 1) +
+                  inner / run$inner
+                
+                shiny::setProgress(
+                  
+                  value = progress,
+                  
+                  detail = paste0(
+                    "Outer ", outer, "/", run$outer,
+                    " | Inner ", inner, "/", run$inner
+                  )
+                )
+              }
+            )
+          }
+        )
+        
+        # Store completed results.
+        
+        hrm_result(result)
+        
+      }, ignoreInit = TRUE)
+      # ====================================================
+      # 6E. BOOTMODE RESULT TABLE
+      # ====================================================
+      
+      output$bootmode_status <- shiny::renderText({
+        
+        if (input$start_analysis == 0) {
+          
+          return("Click Start BOOTMODE analysis to calculate TTS.")
+        }
+        
+        result <- hrm_result()
+        run <- analysis_run()
+        
+        if (is.null(result) || is.null(run)) {
+          return("BOOTMODE results are not yet available.")
+        }
+        
+        if (
+          !identical(run$data, tts_data()) ||
+          !identical(run$time_step, input$binwidth)
+        ) {
+          
+          return("Input data or time step changed. Please rerun BOOTMODE.")
+        }
+        
+        "BOOTMODE analysis complete."
+      })
+      
+      output$tts_mode_table <- shiny::renderTable({
+        
+        shiny::req(input$start_analysis > 0)
+        
+        run <- analysis_run()
+        
+        shiny::req(run, hrm_result())
+        
+        shiny::req(
+          identical(run$data, tts_data()),
+          identical(run$time_step, input$binwidth)
+        )
+        
+        result <- hrm_result() |>
+          dplyr::slice(1)
+        
+        tibble::tibble(
+          
+          Method = "BOOTMODE / HRM",
+          
+          `Time step (Myr)` = run$time_step,
+          
+          `TTS (Myr)` = round(
+            result$mode,
+            3
+          ),
+          
+          `95% CI lower` = round(
+            result$ci_low_2_5_percent,
+            3
+          ),
+          
+          `95% CI upper` = round(
+            result$ci_high_97_5_percent,
+            3
+          ),
+          
+          `Bootstrap SE` = round(
+            result$bootstrap_std_error,
+            3
+          )
+        )
+        
+      }, rownames = FALSE)
+      
+      valid_bootmode <- shiny::reactive({
+        
+        run <- analysis_run()
+        result <- hrm_result()
+        
+        if (is.null(run) || is.null(result)) {
+          return(NULL)
+        }
+        
+        if (
+          !identical(run$data, tts_data()) ||
+          !identical(run$time_step, input$binwidth)
+        ) {
+          return(NULL)
+        }
+        
+        result |>
+          dplyr::slice(1)
+      })
+      
+      # ====================================================
+      # 6F. FIGURE
+      # ====================================================
+      
+      tts_plot_object <- shiny::reactive({
+        
+        data <- tts_data()
+        plot_type <- input$y_type
+        show_map <- isTRUE(input$show_intervals)
+        x_limits <- input$x_limits
+        
+        # --------------------------------------------------
+        # 1. MAIN FIGURE
+        # --------------------------------------------------
+        
+        if (plot_type == "Density") {
+          
+          kde <- kde_result()
+          
+          main_plot <- ggplot2::ggplot(
+            kde$curve,
+            ggplot2::aes(x = time, y = density)
+          ) +
+            
+            ggplot2::geom_area(
+              fill = "turquoise3",
+              alpha = 0.35
+            ) +
+            
+            ggplot2::geom_line(
+              color = "turquoise4",
+              linewidth = 1
+            ) +
+            
+            ggplot2::geom_vline(
+              xintercept = kde$mode,
+              linetype = "dashed",
+              linewidth = 0.8
+            ) +
+            
+            ggplot2::labs(
+              title = "Kernel density estimate",
+              x = "Time (Myr)",
+              y = "Density"
+            )
+          
+          reference_time <- kde$mode
+          
+        } else {
+          
+          points <- preliminary_point_frequencies()
+          
+          modal_points <- points |>
+            dplyr::filter(
+              frequency == max(frequency),
+              frequency > 0
+            )
+          
+          main_plot <- ggplot2::ggplot(
+            points,
+            ggplot2::aes(
+              x = time_point,
+              y = frequency
+            )
+          ) +
+            
+            ggplot2::geom_col(
+              width = input$binwidth,
+              fill = "turquoise3"
+            ) +
+            
+            ggplot2::geom_vline(
+              xintercept = modal_points$time_point,
+              linetype = "dashed",
+              linewidth = 0.8
+            ) +
+            
+            ggplot2::labs(
+              title = "Discrete interval occupancy",
+              x = "Time (Myr)",
+              y = "Number of intervals"
+            )
+          
+          reference_time <- modal_points$time_point
+        }
+        
+        # Main plot formatting
+        # Add BOOTMODE estimate and confidence interval.
+        
+        boot <- valid_bootmode()
+        
+        if (!is.null(boot)) {
+          
+          main_plot <- main_plot +
+            
+            ggplot2::annotate(
+              "rect",
+              xmin = boot$ci_low_2_5_percent,
+              xmax = boot$ci_high_97_5_percent,
+              ymin = -Inf,
+              ymax = Inf,
+              fill = "firebrick",
+              alpha = 0.12
+            ) +
+            
+            ggplot2::geom_vline(
+              xintercept = boot$mode,
+              color = "firebrick",
+              linewidth = 1,
+              linetype = "solid"
+            )
+        }
+        
+        main_plot <- main_plot +
+          
+          ggplot2::coord_cartesian(
+            xlim = x_limits
+          ) +
+          
+          ggplot2::theme_classic(
+            base_size = 12
+          ) +
+          
+          ggplot2::theme(
+            plot.title = ggplot2::element_text(
+              hjust = 0.5,
+              face = "bold"
+            )
+          )
+        
+        # Return main figure if interval map is disabled.
+        
+        if (!show_map) {
+          return(main_plot)
+        }
+        
+        # --------------------------------------------------
+        # 2. INDIVIDUAL INTERVAL MAP
+        # --------------------------------------------------
+        
+        map_data <- tts_interval_map(data)
+        
+        interval_plot <- ggplot2::ggplot(
+          map_data
+        ) +
+          
+          ggplot2::geom_segment(
+            ggplot2::aes(
+              x = xmin,
+              xend = xmax,
+              y = interval_index,
+              yend = interval_index,
+              color = overlap
+            ),
+            linewidth = 1.5,
+            lineend = "butt"
+          ) +
+          
+          ggplot2::scale_color_gradient(
+            low = "#F7C6D9",
+            high = "#123B7A",
+            name = "Overlapping\nintervals"
+          ) +
+          
+          ggplot2::coord_cartesian(
+            xlim = x_limits
+          ) +
+          
+          ggplot2::labs(
+            title = "Species intervals",
+            x = "Time (Myr)",
+            y = NULL
+          ) +
+          
+          ggplot2::theme_classic(
+            base_size = 12
+          ) +
+          
+          ggplot2::theme(
+            axis.text.y = ggplot2::element_blank(),
+            axis.ticks.y = ggplot2::element_blank(),
+            axis.line.y = ggplot2::element_blank(),
+            
+            plot.title = ggplot2::element_text(
+              hjust = 0.5,
+              face = "bold"
+            ),
+            
+            legend.position = "bottom"
+          )
+        
+        # --------------------------------------------------
+        # 3. PRELIMINARY REFERENCE LINE
+        # --------------------------------------------------
+        
+        if (length(reference_time) > 0L) {
+          
+          interval_plot <- interval_plot +
+            
+            ggplot2::geom_vline(
+              xintercept = reference_time,
+              linetype = "dashed",
+              linewidth = 0.7
+            )
+        }
+        
+        # --------------------------------------------------
+        # 4. COMBINE PLOTS
+        # --------------------------------------------------
+        
+        patchwork::wrap_plots(
+          main_plot,
+          interval_plot,
+          ncol = 1,
+          heights = c(2, 1.3)
+        )
+      })
+      
+      output$tts_plot <- shiny::renderPlot({
+        
+        tts_plot_object()
+        
+      })
+      # ====================================================
+      # 6G. DATA AND METHODS
+      # ====================================================
+      
+      output$preview <- shiny::renderTable({
+        
+        tts_data() |>
+          dplyr::select(
+            dplyr::any_of(
+              c(
+                "tree_file",
+                "species",
+                "crown_age",
+                "stem_age",
+                "speciation_interval"
+              )
+            )
+          ) |>
+          utils::head(30)
+        
+      }, rownames = FALSE)
+      
+      
+      output$methods_table <- shiny::renderTable({
+        
+        data <- tts_data()
+        
+        tibble::tibble(
+          
+          Component = c(
+            "Number of species intervals",
+            "Distribution",
+            "Endpoint inclusion",
+            "Discrete time step",
+            "KDE bandwidth",
+            "BOOTMODE outer iterations",
+            "BOOTMODE inner iterations"
+          ),
+          
+          Setting = c(
+            as.character(nrow(data)),
+            "Occupancy-weighted discrete time points",
+            "Inclusive; grid starts at zero",
+            paste0(input$binwidth, " Myr"),
+            paste0(input$kde_bandwidth, " Myr"),
+            as.character(input$bootmode_outer),
+            as.character(input$bootmode_inner)
+          )
+        )
+        
+      }, rownames = FALSE)
+      
+      
+      # ====================================================
+      # 6H. DOWNLOADS
+      # ====================================================
+      
+      output$download_data <-
+        shiny::downloadHandler(
+          
+          filename = function() {
+            "tts_intervals.csv"
+          },
+          
+          content = function(file) {
+            
+            readr::write_csv(
+              tts_data(),
+              file
+            )
+          }
+        )
+      
+      
+      output$download_plot <-
+        shiny::downloadHandler(
+          
+          filename = function() {
+            
+            paste0(
+              "tts_",
+              tolower(input$y_type),
+              "_plot.png"
+            )
+          },
+          
+          content = function(file) {
+            
+            ggplot2::ggsave(
+              
+              filename = file,
+              
+              plot = tts_plot_object(),
+              
+              width = 9,
+              
+              height = if (
+                isTRUE(input$show_intervals)
+              ) 8 else 6,
+              
+              dpi = 300
+            )
+          }
+        )
+      
+      
+      output$download_bootmode <-
+        shiny::downloadHandler(
+          
+          filename = function() {
+            
+            paste0(
+              "bootmode_statistics_",
+              Sys.Date(),
+              ".csv"
+            )
+          },
+          
+          content = function(file) {
+            
+            shiny::req(input$start_analysis > 0)
+            
+            run <- analysis_run()
+            
+            shiny::req(run, hrm_result())
+            
+            result <- hrm_result() |>
+              dplyr::select(
+                -dplyr::any_of("source_file")
+              ) |>
+              dplyr::mutate(
+                n_intervals = nrow(run$data),
+                time_step = run$time_step,
+                outer_iterations = run$outer,
+                inner_iterations = run$inner
+              )
+            
+            readr::write_csv(
+              result,
+              file
+            )
+          }
+        )
+      
     }
   )
-  
-  
-  output$download_plot <- downloadHandler(
-    filename = function() {
-      paste0(
-        "tts_",
-        tolower(input$y_type),
-        "_plot.png"
-      )
-    },
-    content = function(file) {
-      ggsave(
-        filename = file,
-        plot = tts_plot_object(),
-        width = 8,
-        height = 6,
-        dpi = 300
-      )
-    }
-  )
-  
-  })
 }
+
+# ============================================================
+# END OF ANALYZE INTERVALS MODULE
+# ============================================================

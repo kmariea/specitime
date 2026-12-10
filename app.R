@@ -1,3 +1,5 @@
+#---Libraries-------------------------------------------------------------------
+
 library(shiny)
 library(tidyverse)
 library(bslib)
@@ -5,10 +7,17 @@ library(ape)
 library(multimode)
 library(genefilter)
 library(shinycssloaders)
+library(processx)
+
+#-------------------------------------------------------------------------------
+
+#---Helper Scripts--------------------------------------------------------------
 
 source("Shiny_Times_analysisTTS.R")
 source("generate_intervals.R")
 source("home_page.R")
+
+#-------------------------------------------------------------------------------
 
 ui <- page_navbar(
   id = "main_nav",
