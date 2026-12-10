@@ -17,9 +17,9 @@
 
 - Python 3.11 or newer
 - R 4.4 or newer
-	. R packages: shiny, bslib, ape, tidyverse, patchwork, processx, shinycssloaders
+	- R packages: shiny, bslib, ape, tidyverse, patchwork, processx, shinycssloaders
 
-	. use: install.packages(c(
+	- use: install.packages(c(
   			"shiny",
  			"tidyverse",
   			"bslib",
