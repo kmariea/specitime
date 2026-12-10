@@ -1,0 +1,25 @@
+# Generated analysis outputs
+Bootmode.out
+modes.txt
+
+# Windows shortcuts
+*.lnk
+
+# R session files
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local backup scripts
+Shiny_Times_analysisTTS_0.R
+generate_intervals_v.R
+generate_intervals_v_0.0.R
+
+# Unrelated research scripts
+run_prokka.sh
+sanitize_genome_names.py
